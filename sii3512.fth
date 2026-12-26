@@ -83,6 +83,7 @@ ec constant ata-cmd-identify
 40 constant ata-drdy
 08 constant ata-drq
 01 constant ata-err
+20 constant ata-df
 
 \ SATA register offsets within BAR5
 100 constant sata-scontrol0       \ Ch0 SControl
@@ -147,17 +148,39 @@ d# 10000 constant pio-timeout     \ Poll iterations
    drop false
 ;
 
-\ Wait for DRQ (BSY=0, DRQ=1)
+\ Give the drive 400 ns to update its status: one alternate status read
+: settle ( -- ) ctl-base ata-devctl + rb@ drop ;
+
+\ Wait for DRQ (BSY=0, DRQ=1).  Gives up at once if the command failed.
 : wait-drq ( timeout -- ok? )
+   settle
    begin
       1- dup 0>
    while
       cmd-base ata-status + rb@
-      dup ata-bsy and 0=
-      swap ata-drq and 0<> and
-      if drop true exit then
+      dup ata-bsy and 0= if
+         dup ata-err and if 2drop false exit then
+         ata-drq and if drop true exit then
+      else
+         drop
+      then
       d# 10 ms
    repeat
+   drop false
+;
+
+\ Wait for a command to finish: BSY=0 with neither ERR nor DF
+: command-done? ( -- ok? )
+   settle
+   d# 10000
+   begin
+      cmd-base ata-status + rb@
+      dup ata-bsy and 0= if
+         ata-err ata-df or and 0= nip exit
+      then
+      drop 1 ms
+      1- dup 0=
+   until
    drop false
 ;
 
@@ -227,6 +250,14 @@ d# 10000 constant pio-timeout     \ Poll iterations
 \ LBA28 register setup
 \ ================================================================
 
+\ 28-bit commands reach blocks 0 to fffffffe (128 GiB), 1 to 100 at a time.
+\ Anything else is refused: truncating it would hit the wrong blocks.
+: lba28-ok? ( lba count -- ok? )
+   dup 1 101 within 0= if 2drop false exit then
+   over fffffff u< 0= if 2drop false exit then
+   + fffffff u<=
+;
+
 \ Program LBA28 registers and device/head select
 : setup-lba ( buf lba count -- buf count )
    dup cmd-base ata-sector-count + rb!
@@ -244,12 +275,13 @@ d# 10000 constant pio-timeout     \ Poll iterations
 
 \ Read sectors via PIO into caller's buffer
 : read-sectors-pio ( buf lba count -- actual )
+   2dup lba28-ok? 0= if 2drop drop 0 exit then
    0 select-device
    d# 1000 wait-ready 0= if 2drop drop 0 exit then
    setup-lba                                       ( buf count )
    ata-read-pio cmd-base ata-command + rb!
    dup 0 do                                        \ outer: each sector
-      pio-timeout wait-drq 0= if drop i unloop exit then
+      pio-timeout wait-drq 0= if 2drop i unloop exit then
       100 0 do                                     \ inner: 256 words
          cmd-base ata-data + rw@
          2 pick j sector-size * + i 2* + w!
@@ -260,17 +292,19 @@ d# 10000 constant pio-timeout     \ Poll iterations
 
 \ Write sectors via PIO from caller's buffer
 : write-sectors-pio ( buf lba count -- actual )
+   2dup lba28-ok? 0= if 2drop drop 0 exit then
    0 select-device
    d# 1000 wait-ready 0= if 2drop drop 0 exit then
    setup-lba                                       ( buf count )
    ata-write-pio cmd-base ata-command + rb!
    dup 0 do                                        \ outer: each sector
-      pio-timeout wait-drq 0= if drop i unloop exit then
+      pio-timeout wait-drq 0= if 2drop i unloop exit then
       100 0 do                                     \ inner: 256 words
-         2 pick j sector-size * + i 2* + w@
+         over j sector-size * + i 2* + w@
          cmd-base ata-data + rw!
       loop
    loop
+   command-done? 0= if drop 0 then
    nip
 ;
 
@@ -346,6 +380,25 @@ d# 10000 constant pio-timeout     \ Poll iterations
 \ Parent open / close
 \ ================================================================
 
+\ Packages used when this node itself is opened as a disk (see below).
+\ Opening a child node does not pull them in: it passes this node no arguments.
+0 instance value boot-deblocker
+0 instance value boot-label
+
+headerless
+
+: disk-packages ( -- ok? )
+   boot-deblocker 0= if
+      present 1 and 0= if false exit then
+      " " " deblocker" $open-package to boot-deblocker
+      boot-deblocker 0= if false exit then
+      my-args " disk-label" $open-package to boot-label
+   then
+   true
+;
+
+external
+
 external
 
 : open ( -- ok? )
@@ -353,11 +406,56 @@ external
    init-controller 0= if unmap-bars false exit then
    0 to present
    2 0 do i probe-channel loop
-   true
+   \ With arguments this node is being opened as a disk.  disk-label has to
+   \ see them now: the boot block has it put a file system on top.
+   my-args nip if
+      disk-packages dup 0= if unmap-bars then
+   else
+      true
+   then
 ;
 
 : close ( -- )
+   boot-label ?dup if close-package 0 to boot-label then
+   boot-deblocker ?dup if close-package 0 to boot-deblocker then
    unmap-bars
+;
+
+\ ================================================================
+\ The controller node as a disk (port 0)
+\
+\ Solaris knows the disk as .../sii3512@2:a, with no disk@0,0 below it,
+\ and it loads drivers for whatever path it was booted from.  So boot
+\ this node itself:  boot /pci@1f,0/pci@1/sii3512@2:a
+\
+\ Partition offsets are not applied, here or in the disk nodes, so the
+\ boot slice must start at cylinder 0.
+\ ================================================================
+
+: block-size ( -- n ) sector-size ;
+: max-transfer ( -- n ) 8000 ;
+: read-blocks ( addr block# #blocks -- #read )
+   0 to current-channel read-sectors-pio
+;
+: write-blocks ( addr block# #blocks -- #written )
+   0 to current-channel write-sectors-pio
+;
+
+: read ( addr len -- actual )
+   disk-packages 0= if 2drop 0 exit then
+   " read" boot-deblocker $call-method
+;
+: write ( addr len -- actual )
+   disk-packages 0= if 2drop 0 exit then
+   " write" boot-deblocker $call-method
+;
+: seek ( off.lo off.hi -- status )
+   disk-packages 0= if 2drop true exit then
+   " seek" boot-deblocker $call-method
+;
+: load ( addr -- size )
+   disk-packages 0= if drop 0 exit then
+   boot-label if " load" boot-label $call-method else drop 0 then
 ;
 
 \ ================================================================
