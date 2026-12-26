@@ -1,12 +1,12 @@
 \
 \ FCode Driver for Silicon Image SiI3512 (PCI-to-SATA) Controller
-\ Two-level device tree: parent SATA controller + child disk nodes
+\ Two-level device tree: parent SATA controller + child nodes
 \ Compatible with OpenBoot 3.31 on Sun Ultra 5/10
 \
 \ Device tree:
 \   sii3512@X            parent  device_type="ide"
-\     disk@0,0           child   SATA port 0
-\     disk@1,0           child   SATA port 1
+\     disk@0,0           child   SATA port 0 (ATA or ATAPI, adapts at open)
+\     disk@1,0           child   SATA port 1 (ATA or ATAPI, adapts at open)
 \
 \ Unit address: device# (0=port0, 1=port1), LUN (always 0)
 \ SATA: one device per port, no master/slave
@@ -77,6 +77,7 @@ ff ff ff ff bljoin constant num-32
 20 constant ata-read-pio
 30 constant ata-write-pio
 ec constant ata-cmd-identify
+a0 constant ata-cmd-packet        \ ATAPI PACKET command
 
 \ ATA Status bits
 80 constant ata-bsy
@@ -84,6 +85,9 @@ ec constant ata-cmd-identify
 08 constant ata-drq
 01 constant ata-err
 20 constant ata-df
+
+\ ATAPI CDB scratch buffer (12 bytes)
+c buffer: cdb-buf
 
 \ SATA register offsets within BAR5
 100 constant sata-scontrol0       \ Ch0 SControl
@@ -112,6 +116,11 @@ d# 10000 constant pio-timeout     \ Poll iterations
 \ Device presence bitmask — global value, persists across opens
 \ bit0=port0, bit1=port1
 0 value present
+
+\ Device type per port — global values, set at byte-load time
+\ 0=none, 1=ata, 2=atapi
+0 value port0-type
+0 value port1-type
 
 \ ================================================================
 \ Low-level hardware helpers
@@ -184,6 +193,18 @@ d# 10000 constant pio-timeout     \ Poll iterations
    drop false
 ;
 
+\ Wait for not busy (BSY=0 only — ATAPI devices may not set DRDY)
+: wait-not-busy ( timeout -- ok? )
+   begin
+      1- dup 0>
+   while
+      cmd-base ata-status + rb@
+      ata-bsy and 0= if drop true exit then
+      d# 10 ms
+   repeat
+   drop false
+;
+
 \ ================================================================
 \ BA5 Indirect Access (PCI config 0xC0/0xC4)
 \ Eliminates BAR5 memory mapping — uses PCI config space instead.
@@ -232,7 +253,7 @@ d# 10000 constant pio-timeout     \ Poll iterations
    dup 11 swap ba5!               \ DET=1 (COMRESET), SPD=1 (limit Gen1)
    d# 10 ms                       \ Hold COMRESET for 10ms
    10 swap ba5!                    \ DET=0 (normal), SPD=1 (Gen1)
-   d# 200 ms                      \ Wait for PHY to establish link
+   d# 2000 ms                     \ Wait for PHY to establish link (2s for ATAPI)
 ;
 
 \ Reset channel via Task File Configuration + Status register
@@ -250,7 +271,7 @@ d# 10000 constant pio-timeout     \ Poll iterations
 \ LBA28 register setup
 \ ================================================================
 
-\ 28-bit commands reach blocks 0 to fffffffe (128 GiB), 1 to 100 at a time.
+\ 28-bit commands reach blocks 0 to ffffffe (128 GiB), 1 to 100 at a time.
 \ Anything else is refused: truncating it would hit the wrong blocks.
 : lba28-ok? ( lba count -- ok? )
    dup 1 101 within 0= if 2drop false exit then
@@ -309,19 +330,90 @@ d# 10000 constant pio-timeout     \ Poll iterations
 ;
 
 \ ================================================================
+\ ATAPI PIO read
+\ ================================================================
+
+\ Read ATAPI blocks via PIO PACKET command
+\ Builds READ(10) CDB, sends via PACKET, reads data via PIO
+\ Stack kept as ( #blocks addr byte-count ) to avoid return stack
+: atapi-pio-read ( addr block# #blocks -- #read )
+   dup 0= if 2drop drop 0 exit then
+
+   \ Build READ(10) CDB in cdb-buf
+   cdb-buf c 0 fill
+   28 cdb-buf c!                              \ CDB[0] = READ(10) opcode
+   over 18 rshift ff and cdb-buf 2 + c!       \ CDB[2] = LBA[31:24]
+   over 10 rshift ff and cdb-buf 3 + c!       \ CDB[3] = LBA[23:16]
+   over 8 rshift ff and cdb-buf 4 + c!        \ CDB[4] = LBA[15:8]
+   over ff and cdb-buf 5 + c!                 \ CDB[5] = LBA[7:0]
+   dup 8 rshift ff and cdb-buf 7 + c!         \ CDB[7] = xfer count MSB
+   dup ff and cdb-buf 8 + c!                  \ CDB[8] = xfer count LSB
+
+   \ Stack: ( addr block# #blocks )
+   \ Rearrange to ( #blocks addr byte-count )
+   -rot drop                                  \ ( #blocks addr )
+   over 800 *                                 \ ( #blocks addr byte-count )
+
+   0 select-device
+   d# 1000 wait-not-busy 0= if 2drop drop 0 exit then
+
+   \ ATAPI PIO setup: Features=0 (PIO mode), byte count in LBA mid/high
+   0 cmd-base ata-features + rb!
+   dup ff and cmd-base ata-lba-mid + rb!
+   dup 8 rshift ff and cmd-base ata-lba-high + rb!
+
+   \ Issue PACKET command
+   ata-cmd-packet cmd-base ata-command + rb!
+
+   \ Wait for DRQ, send 12-byte CDB as 6 words
+   pio-timeout wait-drq 0= if 2drop drop 0 exit then
+   6 0 do
+      cdb-buf i 2* + dup c@ swap 1+ c@ bwjoin
+      cmd-base ata-data + rw!
+   loop
+
+   \ Wait for data phase DRQ
+   pio-timeout wait-drq 0= if 2drop drop 0 exit then
+
+   \ Read data via PIO: byte-count/2 words into addr
+   \ Stack: ( #blocks addr byte-count )
+   swap                                       \ ( #blocks byte-count addr )
+   over 1 rshift 0 do                         \ loop byte-count/2 times
+      cmd-base ata-data + rw@
+      over i 2* + w!
+   loop
+   2drop                                      \ drop addr and byte-count
+;
+
+\ ================================================================
 \ Device detection
 \ ================================================================
 
-\ Probe one SATA port for a connected device
+\ Probe one SATA port: detect presence + device type
+\ Checks existing link first (IDE-to-SATA bridges may not survive COMRESET).
+\ Only issues COMRESET if no link is already established.
+\ Sets present bitmask AND port0-type/port1-type (0=none, 1=ata, 2=atapi)
+\ ATAPI signature after reset: LBA mid=0x14, LBA high=0xEB
 : probe-channel ( channel# -- )
    to current-channel
    0 select-device                 \ SATA: always device 0
-   sata-comreset                   \ Issue COMRESET
-   sata-link? if                   \ Check if device responded
-      d# 1000 wait-ready if        \ Wait for device to become ready
-         present 1 current-channel lshift or to present
-      then
+   sata-link? 0= if               \ No existing link?
+      sata-comreset                \ Try COMRESET to establish one
    then
+   sata-link? if                   \ Check if device is present
+      d# 1000 wait-not-busy if    \ Wait for BSY to clear (ATAPI safe)
+         present 1 current-channel lshift or to present
+         \ Read ATA/ATAPI signature from taskfile registers
+         cmd-base ata-lba-mid + rb@
+         cmd-base ata-lba-high + rb@
+         eb = swap 14 = and if 2 else 1 then
+      else
+         0                         \ BSY timeout — unknown type
+      then
+   else
+      0                            \ No link — no device
+   then
+   current-channel 0= if to port0-type else to port1-type then
 ;
 
 \ ================================================================
@@ -405,6 +497,8 @@ external
    map-bars
    init-controller 0= if unmap-bars false exit then
    0 to present
+   0 to port0-type
+   0 to port1-type
    2 0 do i probe-channel loop
    \ With arguments this node is being opened as a disk.  disk-label has to
    \ see them now: the boot block has it put a file system on top.
@@ -476,6 +570,11 @@ external
    present swap 1 swap lshift and 0<>
 ;
 
+\ Return device type for a port: 0=none, 1=ata, 2=atapi
+: get-device-type ( device# -- type )
+   0= if port0-type else port1-type then
+;
+
 \ Decode/encode unit address for child nodes: "device#,lun"
 : decode-unit ( adr len -- lo hi ) decode-2int ;
 : encode-unit ( lo hi -- adr len )
@@ -494,6 +593,35 @@ external
    write-sectors-pio
 ;
 
+\ ATAPI block I/O — called by cdrom children
+: atapi-read-blocks ( addr block# #blocks -- #read )
+   atapi-pio-read
+;
+
+\ Diagnostic: probe a SATA port and print status
+\ Shows link status before and after COMRESET
+: sata-diag ( channel# -- )
+   to current-channel
+   ." Port " current-channel . ." :" cr
+   sata-sstatus@ ." SStatus (before COMRESET)=" . cr
+   sata-comreset
+   sata-sstatus@ dup ." SStatus (after COMRESET)=" . cr
+   f and 3 = if
+      ." Link UP - waiting BSY... "
+      d# 1000 wait-not-busy if
+         ." clear" cr
+         ." Status=" cmd-base ata-status + rb@ . cr
+         ." LBA-mid=" cmd-base ata-lba-mid + rb@ . cr
+         ." LBA-high=" cmd-base ata-lba-high + rb@ . cr
+      else
+         ." TIMEOUT" cr
+         ." Status=" cmd-base ata-status + rb@ . cr
+      then
+   else
+      ." No link" cr
+   then
+;
+
 headerless
 
 \ ================================================================
@@ -508,7 +636,16 @@ headerless
 ;
 
 \ ================================================================
+\ Install parent properties at byte-load time
+\ (Hardware probing deferred to open — no instance at byte-load time)
+\ ================================================================
+
+make-properties
+
+\ ================================================================
 \ CHILD: disk@0,0 — SATA port 0
+\ Adapts to ATA or ATAPI at open time via is-atapi instance var.
+\ open returns false if no device detected (type=0).
 \ ================================================================
 
 new-device
@@ -519,91 +656,36 @@ new-device
 
    0 instance value deblocker-ih
    0 instance value disklabel-ih
+   0 instance value is-atapi
 
    external
 
-   : block-size ( -- n ) 200 ;       \ 512 bytes
-   : max-transfer ( -- n ) 8000 ;    \ 32KB
+   : block-size ( -- n ) is-atapi if 800 else 200 then ;
+   : max-transfer ( -- n ) is-atapi if 10000 else 8000 then ;
 
    : read-blocks ( addr block# #blocks -- #read )
-      " pio-read-blocks" $call-parent
+      is-atapi if
+         " atapi-read-blocks" $call-parent
+      else
+         " pio-read-blocks" $call-parent
+      then
    ;
    : write-blocks ( addr block# #blocks -- #written )
-      " pio-write-blocks" $call-parent
+      is-atapi if
+         2drop drop 0              \ ATAPI write not supported
+      else
+         " pio-write-blocks" $call-parent
+      then
    ;
 
    : dma-alloc ( n -- v ) " dma-alloc" $call-parent ;
    : dma-free ( v n -- ) " dma-free" $call-parent ;
 
    : open ( -- ok? )
-      my-unit dup rot                          ( dev# dev# lun )
-      " set-address" $call-parent 0= if       ( dev# )
-         drop false exit
-      then                                     ( dev# )
-      " device-present?" $call-parent 0= if
-         false exit
-      then
-      \ Open deblocker for byte-level I/O
-      " " " deblocker" $open-package dup 0= if
-         false exit
-      then
-      to deblocker-ih
-      \ Open disk-label for partition/boot support (optional)
-      my-args " disk-label" $open-package dup if
-         to disklabel-ih
-      else
-         drop
-      then
-      true
-   ;
-
-   : close ( -- )
-      disklabel-ih ?dup if close-package 0 to disklabel-ih then
-      deblocker-ih ?dup if close-package 0 to deblocker-ih then
-   ;
-
-   : read ( addr len -- actual ) " read" deblocker-ih $call-method ;
-   : write ( addr len -- actual ) " write" deblocker-ih $call-method ;
-   : seek ( off.lo off.hi -- status ) " seek" deblocker-ih $call-method ;
-   : load ( addr -- size )
-      disklabel-ih if
-         " load" disklabel-ih $call-method
-      else
-         drop 0
-      then
-   ;
-
-finish-device
-
-\ ================================================================
-\ CHILD: disk@1,0 — SATA port 1
-\ ================================================================
-
-new-device
-   " disk" name
-   " block" device-type
-   " sata-disk" encode-string " compatible" property
-   1 encode-int 0 encode-int encode+ " reg" property
-
-   0 instance value deblocker-ih
-   0 instance value disklabel-ih
-
-   external
-
-   : block-size ( -- n ) 200 ;
-   : max-transfer ( -- n ) 8000 ;
-
-   : read-blocks ( addr block# #blocks -- #read )
-      " pio-read-blocks" $call-parent
-   ;
-   : write-blocks ( addr block# #blocks -- #written )
-      " pio-write-blocks" $call-parent
-   ;
-
-   : dma-alloc ( n -- v ) " dma-alloc" $call-parent ;
-   : dma-free ( v n -- ) " dma-free" $call-parent ;
-
-   : open ( -- ok? )
+      \ Check device type — fail if nothing connected
+      my-unit drop " get-device-type" $call-parent
+      dup 0= if drop false exit then
+      2 = to is-atapi
       my-unit dup rot
       " set-address" $call-parent 0= if drop false exit then
       " device-present?" $call-parent 0= if false exit then
@@ -630,28 +712,72 @@ new-device
 finish-device
 
 \ ================================================================
-\ Entry point
+\ CHILD: disk@1,0 — SATA port 1
+\ Adapts to ATA or ATAPI at open time via is-atapi instance var.
+\ open returns false if no device detected (type=0).
 \ ================================================================
 
-: probe-pci ( -- )
-   \ Verify vendor/device ID
-   0 my-space + " config-l@" $call-parent
-   sii-device-id 10 lshift sii-vendor-id or
-   <> if exit then
-   make-properties
-   finish-device
-;
+new-device
+   " disk" name
+   " block" device-type
+   " sata-disk" encode-string " compatible" property
+   1 encode-int 0 encode-int encode+ " reg" property
 
-\ Select mode based on loading context:
-\ - PCI expansion ROM: probe-pci checks IDs + calls finish-device
-\ - TFTP/NVRAMRC:      just install properties (child nodes already created)
-true value tftp-test?
+   0 instance value deblocker-ih
+   0 instance value disklabel-ih
+   0 instance value is-atapi
 
-tftp-test? if
-   make-properties
-else
-   probe-pci
-then
+   external
+
+   : block-size ( -- n ) is-atapi if 800 else 200 then ;
+   : max-transfer ( -- n ) is-atapi if 10000 else 8000 then ;
+
+   : read-blocks ( addr block# #blocks -- #read )
+      is-atapi if
+         " atapi-read-blocks" $call-parent
+      else
+         " pio-read-blocks" $call-parent
+      then
+   ;
+   : write-blocks ( addr block# #blocks -- #written )
+      is-atapi if
+         2drop drop 0              \ ATAPI write not supported
+      else
+         " pio-write-blocks" $call-parent
+      then
+   ;
+
+   : dma-alloc ( n -- v ) " dma-alloc" $call-parent ;
+   : dma-free ( v n -- ) " dma-free" $call-parent ;
+
+   : open ( -- ok? )
+      my-unit drop " get-device-type" $call-parent
+      dup 0= if drop false exit then
+      2 = to is-atapi
+      my-unit dup rot
+      " set-address" $call-parent 0= if drop false exit then
+      " device-present?" $call-parent 0= if false exit then
+      " " " deblocker" $open-package dup 0= if false exit then
+      to deblocker-ih
+      my-args " disk-label" $open-package dup if
+         to disklabel-ih
+      else drop then
+      true
+   ;
+
+   : close ( -- )
+      disklabel-ih ?dup if close-package 0 to disklabel-ih then
+      deblocker-ih ?dup if close-package 0 to deblocker-ih then
+   ;
+
+   : read ( addr len -- actual ) " read" deblocker-ih $call-method ;
+   : write ( addr len -- actual ) " write" deblocker-ih $call-method ;
+   : seek ( off.lo off.hi -- status ) " seek" deblocker-ih $call-method ;
+   : load ( addr -- size )
+      disklabel-ih if " load" disklabel-ih $call-method else drop 0 then
+   ;
+
+finish-device
 
 \ ================================================================
 \ NVRAMRC Installation
@@ -686,6 +812,11 @@ then
 \   ok setenv boot-device sata-disk
 \   ok setenv use-nvramrc? true
 \   ok reset-all
+\
+\ Children adapt to ATA or ATAPI at open time:
+\   - ATA disk on port 0  → disk@0,0 (512-byte sectors, PIO read/write)
+\   - ATAPI CD-ROM on port 1 → disk@1,0 (2048-byte sectors, PACKET read)
+\   - Empty port → disk@N,0 exists but open returns false
 \
 \ Note: Requires TFTP server to be reachable on every boot.
 \ WIP : Standalone operation, requires flash sii3512.fc to the card's EEPROM.
