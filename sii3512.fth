@@ -799,6 +799,7 @@ finish-device
 \   load net:<IP_OF_TFTP>,sii3512.fc,<IP_OF_SUN_HOST>,<IP_OF_GATEWAY>
 \   load-base 1 byte-load
 \   device-end
+\   devalias sata /pci@1f,0/pci@1/sii3512@2
 \   install-console
 \   banner
 \
@@ -808,10 +809,17 @@ finish-device
 \
 \ One-time setup at ok prompt:
 \
-\   ok nvalias sata-disk /pci@1f,0/pci@1/sii3512@2/disk@0,0
-\   ok setenv boot-device sata-disk
 \   ok setenv use-nvramrc? true
 \   ok reset-all
+\
+\ To boot Solaris from port 0, boot the controller node, not disk@0,0
+\ (Solaris cannot boot through the child node):
+\
+\   ok boot sata:a
+\
+\ To make it the default:
+\
+\   ok setenv boot-device sata:a
 \
 \ Children adapt to ATA or ATAPI at open time:
 \   - ATA disk on port 0  → disk@0,0 (512-byte sectors, PIO read/write)
